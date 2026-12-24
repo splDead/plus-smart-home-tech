@@ -11,6 +11,7 @@ import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.errors.RebalanceInProgressException;
+import org.apache.kafka.common.errors.WakeupException;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import ru.yandex.practicum.analyzer.config.AnalyzerProperties;
 import ru.yandex.practicum.kafka.deserializer.BaseAvroDeserializer;
@@ -18,13 +19,14 @@ import ru.yandex.practicum.kafka.deserializer.BaseAvroDeserializer;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 
 @Slf4j
 abstract class KafkaProcessor<T extends SpecificRecordBase> implements Runnable {
 
     private final AnalyzerProperties.Consumer settings;
     private final KafkaConsumer<String, T> consumer;
-    private volatile boolean running = true;
+    private volatile CountDownLatch finished = new CountDownLatch(0);
 
     protected KafkaProcessor(String bootstrapServers, AnalyzerProperties.Consumer settings, Schema schema) {
         this.settings = settings;
@@ -37,35 +39,38 @@ abstract class KafkaProcessor<T extends SpecificRecordBase> implements Runnable 
     protected abstract void process(ConsumerRecords<String, T> records);
 
     @Override
-    public synchronized void run() {
+    public void run() {
+        finished = new CountDownLatch(1);
         try {
             consumer.subscribe(List.of(settings.topic()));
-            while (running) {
+            while (true) {
                 process(consumer.poll(settings.pollTimeout()));
             }
-        } catch (Exception e) {
-            log.error("Failed to process topic {}", settings.topic(), e);
+        } catch (WakeupException e) {
+            log.info("Stopping consumer of topic {}", settings.topic());
+        } finally {
+            try {
+                consumer.close();
+            } finally {
+                finished.countDown();
+            }
         }
-    }
-
-    protected boolean isRunning() {
-        return running;
     }
 
     protected void commit(Map<TopicPartition, OffsetAndMetadata> offsets) {
         try {
             consumer.commitSync(offsets);
+        } catch (WakeupException e) {
+            consumer.commitSync(offsets);
+            throw e;
         } catch (CommitFailedException | RebalanceInProgressException e) {
             log.warn("Offsets {} are not committed because of a rebalance", offsets, e);
         }
     }
 
     @PreDestroy
-    void stop() {
-        running = false;
-        synchronized (this) {
-            log.info("Closing consumer of topic {}", settings.topic());
-            consumer.close();
-        }
+    void stop() throws InterruptedException {
+        consumer.wakeup();
+        finished.await();
     }
 }

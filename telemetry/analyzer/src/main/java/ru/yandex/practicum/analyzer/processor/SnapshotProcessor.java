@@ -29,9 +29,6 @@ public class SnapshotProcessor extends KafkaProcessor<SensorsSnapshotAvro> {
     @Override
     protected void process(ConsumerRecords<String, SensorsSnapshotAvro> records) {
         for (ConsumerRecord<String, SensorsSnapshotAvro> record : records) {
-            if (!isRunning()) {
-                return;
-            }
             scenarioService.findActions(record.value()).forEach(hubRouterClient::send);
             commit(Map.of(new TopicPartition(record.topic(), record.partition()),
                     new OffsetAndMetadata(record.offset() + 1)));
